@@ -38,12 +38,21 @@ key pair is generated each boot and clients must be re-imported.
 | Variable | Meaning |
 |---|---|
 | `XRAY_HOST` | Public hostname used in the printed link |
-| `XRAY_PUBLIC_PORT` | Public port if it differs from the app's internal `PORT` |
-| `XRAY_PORT` | Inbound port if the platform doesn't set `PORT` |
+| `XRAY_PUBLIC_PORT` | Public port if it differs from the app's internal port |
+| `XRAY_TRANSPORT` | `ws` (default — works behind the platform's TLS proxy) or `reality` (needs a raw TCP port) |
+| `XRAY_TLS` | `off` only if the proxy does NOT terminate TLS (default `on`) |
+| `XRAY_PATH` | Fixed ws path instead of the generated one |
+| `XRAY_PORT` | Inbound port override (default: `SERVER_PORT`, then `PORT`, then 443) |
 | `XRAY_STATE` | Where the identity file lives (default `data/state.json`) |
 | `XRAY_UUID` / `XRAY_PRIVKEY` / `XRAY_PUBKEY` / `XRAY_SHORTID` | Pin identity values manually instead of auto-generation |
-| `XRAY_SNI` | Borrowed TLS identity (default `www.microsoft.com`) |
+| `XRAY_SNI` | Borrowed TLS identity for reality mode (default `www.microsoft.com`) |
 | `XRAY_VERSION` | Xray-core release tag (default `v25.9.11`) |
+
+Transport notes: app-hosting panels proxy your HTTPS domain through their own
+TLS certificate, which breaks Reality handshakes — that's why the default is
+`ws` (VLESS over WebSocket, TLS handled by the proxy). Switch to `reality`
+only if your panel exposes a raw TCP port that is directly reachable from
+the internet.
 
 ## Import into v2rayN
 

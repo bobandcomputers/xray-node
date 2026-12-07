@@ -59,10 +59,18 @@ function run(cmd, args) {
 }
 
 // ---------- config from env ----------
+// Port: prefer explicit XRAY_PORT, then this platform's SERVER_PORT
+// (Pterodactyl-style panels), then generic PORT, then 443.
+const PORT =
+  process.env.XRAY_PORT || process.env.SERVER_PORT || process.env.PORT || "443";
 const ENV = {
-  PORT: process.env.PORT || process.env.XRAY_PORT || "443",
+  PORT,
+  // "ws" works behind TLS-terminating proxies (bot-hosting domains);
+  // "reality" needs a raw TCP port reachable from the internet.
+  TRANSPORT: (process.env.XRAY_TRANSPORT || "ws").toLowerCase(),
+  TLS: (process.env.XRAY_TLS || "on").toLowerCase(),
   PUBLIC_HOST: process.env.XRAY_HOST || "",
-  PUBLIC_PORT: process.env.XRAY_PUBLIC_PORT || process.env.PORT || "443",
+  PUBLIC_PORT: process.env.XRAY_PUBLIC_PORT || PORT,
   SNI: process.env.XRAY_SNI || "www.microsoft.com",
   FLOW: process.env.XRAY_FLOW || "xtls-rprx-vision",
   LOG_LEVEL: process.env.XRAY_LOGLEVEL || "warning",
@@ -112,6 +120,7 @@ function loadIdentity() {
       privateKey: process.env.XRAY_PRIVKEY || "",
       publicKey: process.env.XRAY_PUBKEY || "",
       shortId: process.env.XRAY_SHORTID || crypto.randomBytes(8).toString("hex"),
+      path: process.env.XRAY_PATH || "/" + crypto.randomBytes(6).toString("hex"),
     };
   }
 
@@ -119,6 +128,12 @@ function loadIdentity() {
     try {
       const s = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
       if (s.uuid && s.privateKey && s.publicKey) {
+        if (!s.path) {
+          // state from an older version - add the ws path and re-save
+          s.path = "/" + crypto.randomBytes(6).toString("hex");
+          fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+          fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
+        }
         log(`reusing identity from ${STATE_FILE} (uuid ${s.uuid})`);
         return s;
       }
@@ -130,6 +145,8 @@ function loadIdentity() {
   const id = {
     uuid: crypto.randomUUID(),
     shortId: crypto.randomBytes(8).toString("hex"),
+    // WebSocket path for ws transport; random so it's not guessable
+    path: "/" + crypto.randomBytes(6).toString("hex"),
     privateKey: "",
     publicKey: "",
   };
@@ -153,19 +170,9 @@ function loadIdentity() {
 
 // ---------- 3. generate config ----------
 function writeConfig(id) {
-  const config = {
-    log: { loglevel: ENV.LOG_LEVEL },
-    inbounds: [
-      {
-        tag: "vless-reality",
-        listen: "0.0.0.0",
-        port: Number(ENV.PORT),
-        protocol: "vless",
-        settings: {
-          clients: [{ id: id.uuid, flow: ENV.FLOW }],
-          decryption: "none",
-        },
-        streamSettings: {
+  const stream =
+    ENV.TRANSPORT === "reality"
+      ? {
           network: "tcp",
           security: "reality",
           realitySettings: {
@@ -176,7 +183,26 @@ function writeConfig(id) {
             privateKey: id.privateKey,
             shortIds: [id.shortId],
           },
+        }
+      : {
+          network: "ws",
+          security: "none", // TLS is handled by the platform's proxy
+          wsSettings: { path: id.path },
+        };
+
+  const config = {
+    log: { loglevel: ENV.LOG_LEVEL },
+    inbounds: [
+      {
+        tag: `vless-${ENV.TRANSPORT}`,
+        listen: "0.0.0.0",
+        port: Number(ENV.PORT),
+        protocol: "vless",
+        settings: {
+          clients: [{ id: id.uuid, flow: ENV.TRANSPORT === "reality" ? ENV.FLOW : "" }],
+          decryption: "none",
         },
+        streamSettings: stream,
       },
     ],
     outbounds: [
@@ -186,27 +212,45 @@ function writeConfig(id) {
   };
 
   fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2));
-  log(`config written to ${CONFIG} (port ${ENV.PORT}, sni ${ENV.SNI})`);
+  log(`config written to ${CONFIG} (transport ${ENV.TRANSPORT}, port ${ENV.PORT})`);
   return id;
 }
 
 // ---------- 4. run ----------
+function buildLink(id) {
+  const host = ENV.PUBLIC_HOST || "<your-app-host>";
+  if (ENV.TRANSPORT === "reality") {
+    return (
+      `vless://${id.uuid}@${host}:${ENV.PUBLIC_PORT}` +
+      `?encryption=none&flow=${ENV.FLOW}&security=reality&sni=${ENV.SNI}` +
+      `&fp=chrome&pbk=${id.publicKey}&sid=${id.shortId}&type=tcp#xray-node`
+    );
+  }
+  const security = ENV.TLS === "off" ? "none" : "tls";
+  let q =
+    `encryption=none&security=${security}&type=ws` +
+    `&host=${host}&path=${encodeURIComponent(id.path)}`;
+  if (security === "tls") q += `&sni=${host}`;
+  return `vless://${id.uuid}@${host}:${ENV.PUBLIC_PORT}?${q}#xray-node`;
+}
+
 (async () => {
   await ensureBinary();
   const id = writeConfig(loadIdentity());
 
-  const host = ENV.PUBLIC_HOST || "<your-app-host>";
-  const link =
-    `vless://${id.uuid}@${host}:${ENV.PUBLIC_PORT}` +
-    `?encryption=none&flow=${ENV.FLOW}&security=reality&sni=${ENV.SNI}` +
-    `&fp=chrome&pbk=${id.publicKey}&sid=${id.shortId}&type=tcp#xray-node`;
   log("");
   log("=========== CLIENT CONFIG ===========");
-  log(link);
+  log(buildLink(id));
+  log("transport: " + ENV.TRANSPORT);
   log("uuid:      " + id.uuid);
-  log("publicKey: " + id.publicKey);
-  log("shortId:   " + id.shortId);
-  log("sni:       " + ENV.SNI);
+  log("host:      " + (ENV.PUBLIC_HOST || "(set XRAY_HOST to fill this in)"));
+  if (ENV.TRANSPORT === "reality") {
+    log("publicKey: " + id.publicKey);
+    log("shortId:   " + id.shortId);
+    log("sni:       " + ENV.SNI);
+  } else {
+    log("path:      " + id.path);
+  }
   log("=====================================");
   log("");
 
