@@ -2,6 +2,7 @@
 // then execs the xray binary. Designed for unprivileged Node.js app hosts
 // where the platform forwards TCP to one app port.
 const { execFileSync, spawnSync } = require("child_process");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -11,6 +12,10 @@ const ROOT = __dirname;
 const BIN_DIR = path.join(ROOT, "bin");
 const XRAY = path.join(BIN_DIR, "xray");
 const CONFIG = path.join(ROOT, "config.json");
+// Identity is persisted here so UUID and Reality keys survive restarts.
+// Point XRAY_STATE at a mounted volume if the platform wipes the disk.
+const STATE_FILE =
+  process.env.XRAY_STATE || path.join(ROOT, "data", "state.json");
 
 // ---------- helpers ----------
 function log(msg) {
@@ -56,11 +61,8 @@ function run(cmd, args) {
 // ---------- config from env ----------
 const ENV = {
   PORT: process.env.PORT || process.env.XRAY_PORT || "443",
-  UUID:
-    process.env.XRAY_UUID ||
-    // Deterministic fallback so first boot works without setup.
-    // REPLACE on a real deployment - see README.
-    "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  PUBLIC_HOST: process.env.XRAY_HOST || "",
+  PUBLIC_PORT: process.env.XRAY_PUBLIC_PORT || process.env.PORT || "443",
   SNI: process.env.XRAY_SNI || "www.microsoft.com",
   FLOW: process.env.XRAY_FLOW || "xtls-rprx-vision",
   LOG_LEVEL: process.env.XRAY_LOGLEVEL || "warning",
@@ -101,12 +103,56 @@ async function ensureBinary() {
   log("xray binary ready");
 }
 
-// ---------- 2. generate config ----------
-function writeConfig() {
-  // shortId: 8 hex chars (Xray accepts up to 16)
-  const shortId = process.env.XRAY_SHORTID || "0123456789abcdef".slice(0, 8);
-  // publicKey must be the Reality key pair's public half; without it
-  // clients cannot connect. Generate a pair if not provided.
+// ---------- 2. identity: auto-generated, persisted across restarts ----------
+function loadIdentity() {
+  // Env overrides still win, for people who want to pin values manually.
+  if (process.env.XRAY_UUID) {
+    return {
+      uuid: process.env.XRAY_UUID,
+      privateKey: process.env.XRAY_PRIVKEY || "",
+      publicKey: process.env.XRAY_PUBKEY || "",
+      shortId: process.env.XRAY_SHORTID || crypto.randomBytes(8).toString("hex"),
+    };
+  }
+
+  if (fs.existsSync(STATE_FILE)) {
+    try {
+      const s = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+      if (s.uuid && s.privateKey && s.publicKey) {
+        log(`reusing identity from ${STATE_FILE} (uuid ${s.uuid})`);
+        return s;
+      }
+    } catch {
+      log("state file unreadable - regenerating identity");
+    }
+  }
+
+  const id = {
+    uuid: crypto.randomUUID(),
+    shortId: crypto.randomBytes(8).toString("hex"),
+    privateKey: "",
+    publicKey: "",
+  };
+
+  const gen = spawnSync(XRAY, ["x25519"], { encoding: "utf8" });
+  if (gen.status !== 0) fail(`xray x25519 failed: ${gen.stderr}`);
+  // Newer Xray prints `PrivateKey:` and `Password:` (the public key in
+  // base64.RawURLEncoding); older versions printed `Private key:` /
+  // `Public key:`. Accept both.
+  id.privateKey = gen.stdout.match(/Private[Kk]ey:\s*(\S+)/)?.[1] || "";
+  id.publicKey =
+    gen.stdout.match(/Public key:\s*(\S+)/)?.[1] ||
+    gen.stdout.match(/Password:\s*(\S+)/)?.[1] || "";
+  if (!id.privateKey || !id.publicKey) fail("could not parse xray x25519 output");
+
+  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  fs.writeFileSync(STATE_FILE, JSON.stringify(id, null, 2));
+  log(`new identity generated and saved to ${STATE_FILE}`);
+  return id;
+}
+
+// ---------- 3. generate config ----------
+function writeConfig(id) {
   const config = {
     log: { loglevel: ENV.LOG_LEVEL },
     inbounds: [
@@ -116,7 +162,7 @@ function writeConfig() {
         port: Number(ENV.PORT),
         protocol: "vless",
         settings: {
-          clients: [{ id: ENV.UUID, flow: ENV.FLOW }],
+          clients: [{ id: id.uuid, flow: ENV.FLOW }],
           decryption: "none",
         },
         streamSettings: {
@@ -127,8 +173,8 @@ function writeConfig() {
             dest: `${ENV.SNI}:443`,
             xver: 0,
             serverNames: [ENV.SNI],
-            privateKey: process.env.XRAY_PRIVKEY || "",
-            shortIds: [shortId],
+            privateKey: id.privateKey,
+            shortIds: [id.shortId],
           },
         },
       },
@@ -139,32 +185,30 @@ function writeConfig() {
     ],
   };
 
-  // Reality requires a real key pair; generate with `xray x25519` on first boot.
-  if (!process.env.XRAY_PRIVKEY) {
-    log("XRAY_PRIVKEY not set - generating a Reality key pair");
-    const gen = spawnSync(XRAY, ["x25519"], { encoding: "utf8" });
-    if (gen.status !== 0) fail(`xray x25519 failed: ${gen.stderr}`);
-    // Newer Xray prints `PrivateKey:` and `Password:` (the public key in
-    // base64.RawURLEncoding); older versions printed `Private key:` /
-    // `Public key:`. Accept both.
-    const priv = gen.stdout.match(/Private[Kk]ey:\s*(\S+)/)?.[1];
-    const pub =
-      gen.stdout.match(/Public key:\s*(\S+)/)?.[1] ||
-      gen.stdout.match(/Password:\s*(\S+)/)?.[1];
-    if (!priv || !pub) fail("could not parse xray x25519 output");
-    config.inbounds[0].streamSettings.realitySettings.privateKey = priv;
-    log(`Reality PUBLIC key (needed by clients): ${pub}`);
-    log("Save it - it changes on every boot unless you set XRAY_PRIVKEY + XRAY_PUBKEY.");
-  }
-
   fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2));
   log(`config written to ${CONFIG} (port ${ENV.PORT}, sni ${ENV.SNI})`);
+  return id;
 }
 
-// ---------- 3. run ----------
+// ---------- 4. run ----------
 (async () => {
   await ensureBinary();
-  writeConfig();
+  const id = writeConfig(loadIdentity());
+
+  const host = ENV.PUBLIC_HOST || "<your-app-host>";
+  const link =
+    `vless://${id.uuid}@${host}:${ENV.PUBLIC_PORT}` +
+    `?encryption=none&flow=${ENV.FLOW}&security=reality&sni=${ENV.SNI}` +
+    `&fp=chrome&pbk=${id.publicKey}&sid=${id.shortId}&type=tcp#xray-node`;
+  log("");
+  log("=========== CLIENT CONFIG ===========");
+  log(link);
+  log("uuid:      " + id.uuid);
+  log("publicKey: " + id.publicKey);
+  log("shortId:   " + id.shortId);
+  log("sni:       " + ENV.SNI);
+  log("=====================================");
+  log("");
 
   log(`starting xray on port ${ENV.PORT}`);
   const r = run(XRAY, ["run", "-c", CONFIG, "-format", "json"]);
