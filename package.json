@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Self-contained Xray-core (VLESS + Reality) launcher for Node.js app hosts",
-  "main": "start.js",
+  "main": "index.js",
   "scripts": {
-    "start": "node start.js"
+    "start": "node index.js"
   },
   "engines": {
     "node": ">=18"

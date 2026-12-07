@@ -6,7 +6,7 @@ Clients connect with **v2rayN / v2rayNG / Nekoray**.
 
 ## How it works
 
-`start.js` does four things on boot:
+`index.js` does four things on boot:
 
 1. Downloads the Xray-core binary (linux x64/arm64) into `bin/` if missing
 2. Loads or creates the **identity** — UUID, Reality key pair and shortId —
