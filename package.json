@@ -1,0 +1,13 @@
+{
+  "name": "xray-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained Xray-core (VLESS + Reality) launcher for Node.js app hosts",
+  "main": "start.js",
+  "scripts": {
+    "start": "node start.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
